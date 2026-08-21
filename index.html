@@ -4,6 +4,7 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>📈 추세선 기반 선형 회귀(예측) 분석</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%93%88%3C/text%3E%3C/svg%3E" />
 <style>
   :root {
     --bg: #f5f6f8;
@@ -666,6 +667,9 @@ function trainTestSplit(x, y, testSize, seed) {
 }
 
 const mean = (arr) => arr.reduce((a, b) => a + b, 0) / arr.length;
+// 행 수가 많을 때 Math.min(...arr) 는 스택을 넘길 수 있어 반복문으로 계산한다.
+function arrMin(arr) { let m = Infinity; for (const v of arr) if (v < m) m = v; return m; }
+function arrMax(arr) { let m = -Infinity; for (const v of arr) if (v > m) m = v; return m; }
 function mse(x, y, a, b) {
   let s = 0;
   for (let i = 0; i < x.length; i++) { const d = y[i] - (a * x[i] + b); s += d * d; }
@@ -676,6 +680,11 @@ function mse(x, y, a, b) {
  * 4. 캔버스 차트 (matplotlib 대체)
  * ========================================================== */
 const CHART_REGISTRY = new Map();
+
+/** GIF 프레임용 캔버스는 getImageData 를 반복 호출하므로 readback 최적화 힌트를 준다. */
+function get2d(canvas) {
+  return canvas.getContext("2d", canvas.__readback ? { willReadFrequently: true } : undefined);
+}
 
 function niceTicks(min, max, target = 6) {
   if (!Number.isFinite(min) || !Number.isFinite(max)) return [0, 1];
@@ -704,8 +713,8 @@ function drawPlot(canvas, cfg, width, height, dpr = window.devicePixelRatio || 1
   const W = width, H = height;
   canvas.width = Math.round(W * dpr);
   canvas.height = Math.round(H * dpr);
-  if (canvas.style) { canvas.style.width = W + "px"; canvas.style.height = H + "px"; }
-  const ctx = canvas.getContext("2d");
+  if (!canvas.__readback) { canvas.style.width = W + "px"; canvas.style.height = H + "px"; }
+  const ctx = get2d(canvas);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, W, H);
@@ -955,7 +964,7 @@ function lzwEncode(pixels, minCodeSize = 8) {
 
 /** 캔버스 한 장 → 압축된 프레임 데이터 */
 function encodeFrame(canvas) {
-  const ctx = canvas.getContext("2d");
+  const ctx = get2d(canvas);
   const { data, width, height } = ctx.getImageData(0, 0, canvas.width, canvas.height);
   const pixels = new Uint8Array(width * height);
   for (let i = 0, j = 0; i < pixels.length; i++, j += 4) pixels[i] = quantize(data[j], data[j + 1], data[j + 2]);
@@ -1225,8 +1234,15 @@ $("to4").addEventListener("click", () => goto(4));
 function renderStep4() {
   const xs = df_col(S.dfClean, S.Xname);
   const ys = df_col(S.dfClean, S.Yname);
-  const Xmax = Math.max(...xs), Xmin = Math.min(...xs);
-  const Ymax = Math.max(...ys), Ymin = Math.min(...ys);
+  const Xmax = arrMax(xs), Xmin = arrMin(xs);
+  const Ymax = arrMax(ys), Ymin = arrMin(ys);
+
+  if (Xmax === Xmin || Ymax === Ymin) {
+    S.dfNorm = null;
+    $("s4-metrics").innerHTML = alertHTML("error", "선택한 변수의 값이 모두 같아 Min-Max 정규화를 할 수 없습니다. 3단계에서 다른 변수를 선택해 주세요.");
+    $("s4-table").innerHTML = "";
+    return;
+  }
   Object.assign(S, { Xmax, Xmin, Ymax, Ymin });
 
   renderMetrics($("s4-metrics"), [
@@ -1275,7 +1291,7 @@ function renderStep6() {
   $("s6-formula").innerHTML = `y = ${a} · x + ${b}`;
 
   const x = S.xTrain, y = S.yTrain;
-  const xmin = Math.min(...x), xmax = Math.max(...x);
+  const xmin = arrMin(x), xmax = arrMax(x);
   const line = [xmin, xmax];
   chart("s6-chart", {
     title: "초기 추세선 (Initial Trend Line)",
@@ -1304,7 +1320,11 @@ function renderStep7() {
 $("to8").addEventListener("click", () => goto(8));
 
 /* ── STEP 8 ─────────────────────────────── */
-const GIF_W = 660, GIF_H = 420, MAX_FRAMES = 300;
+const GIF_W = 600, GIF_H = 380, MAX_FRAMES = 300;
+
+function formatBytes(bytes) {
+  return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(2)} MB` : `${(bytes / 1024).toFixed(1)} KB`;
+}
 
 function renderStep8() {
   const trained = S.aFinal !== null;
@@ -1313,11 +1333,12 @@ function renderStep8() {
   if (!trained) return;
 
   $("s8-result").innerHTML = `학습 완료 → a = <b>${fmt(S.aFinal, 6)}</b>, b = <b>${fmt(S.bFinal, 6)}</b>`;
-  $("s8-gif-caption").textContent = `경사하강법으로 추세선이 갱신되는 과정 · 프레임 ${S.gifFrames.length}장 · GIF 용량 ${(S.gifSize / 1024).toFixed(1)} KB`;
+  const heavy = S.gifSize > 3 * 1024 * 1024 ? " · 용량을 줄이려면 'GIF 프레임 간격'을 늘려보세요." : "";
+  $("s8-gif-caption").textContent = `경사하강법으로 추세선이 갱신되는 과정 · 프레임 ${S.gifFrames.length}장 · GIF 용량 ${formatBytes(S.gifSize)}${heavy}`;
   renderTable($("s8-logs"), ["i", "MSE", "a", "b"], S.logs.map(([i, m, a, b]) => [i, m, a, b]));
 
   const x = S.xTrain, y = S.yTrain;
-  const xmin = Math.min(...x), xmax = Math.max(...x);
+  const xmin = arrMin(x), xmax = arrMax(x);
   chart("s8-chart", {
     title: "최종 추세선 (Final Trend Line)",
     xlabel: S.Xname, ylabel: S.Yname,
@@ -1361,13 +1382,14 @@ async function train() {
   const frameSet = new Set(frameEpochs);
 
   // 축 범위 고정 (애니메이션 떨림 방지)
-  const xMin = Math.min(...x), xMax = Math.max(...x);
-  const yMin = Math.min(...y), yMax = Math.max(...y);
+  const xMin = arrMin(x), xMax = arrMax(x);
+  const yMin = arrMin(y), yMax = arrMax(y);
   const xPad = (xMax - xMin) * 0.05 || 0.05;
   const yPad = (yMax - yMin) * 0.1 || 0.1;
   const xs = Array.from({ length: 100 }, (_, i) => xMin + ((xMax - xMin) * i) / 99);
 
   const offscreen = document.createElement("canvas");
+  offscreen.__readback = true;
 
   show($("s8-progress"), true);
   show($("s8-actions"), false);
@@ -1483,8 +1505,8 @@ function renderStep9() {
   const r2 = 1 - ssr / sst;
   renderMetrics($("s9-metrics"), [["결정계수 R²", fmt(r2, 6)], ["테스트 MSE", fmt(mse(S.xTest, S.yTest, S.aFinal, S.bFinal), 6)]]);
 
-  const lo = Math.min(Math.min(...S.yTest), Math.min(...yPred));
-  const hi = Math.max(Math.max(...S.yTest), Math.max(...yPred));
+  const lo = Math.min(arrMin(S.yTest), arrMin(yPred));
+  const hi = Math.max(arrMax(S.yTest), arrMax(yPred));
   chart("s9-scatter", {
     title: "Predicted vs Actual",
     xlabel: "Actual", ylabel: "Predicted",
